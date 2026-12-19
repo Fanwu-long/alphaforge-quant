@@ -144,10 +144,27 @@ def run_portfolio_backtest(
     # Align arrays
     close_arr = bundle.fields["close"].to_numpy(dtype=np.float64)
     open_arr = bundle.fields["open"].to_numpy(dtype=np.float64)
+    vol_arr = bundle.fields["volume"].to_numpy(dtype=np.float64)
     vol20_arr = bundle.fields["ret1"].rolling(20, min_periods=10).std().to_numpy(dtype=np.float64)
     trad_arr = bundle.tradable.to_numpy(dtype=bool)
     lim_up_arr = bundle.limit_up.to_numpy(dtype=bool)
     lim_dn_arr = bundle.limit_down.to_numpy(dtype=bool)
+    # Open-auction limit-up/down masks (strictly open[t] / close[t-1] - 1, zero same-day close lookahead!)
+    if getattr(bundle, "open_limit_up", None) is not None and getattr(bundle, "open_limit_down", None) is not None:
+        open_lim_up_arr = bundle.open_limit_up.to_numpy(dtype=bool)
+        open_lim_dn_arr = bundle.open_limit_down.to_numpy(dtype=bool)
+    else:
+        prev_c_df = bundle.fields["close"].shift(1).replace(0.0, np.nan)
+        open_ret_df = bundle.fields["open"] / prev_c_df - 1.0
+        open_lim_up_arr = open_ret_df.ge(0.095).fillna(False).to_numpy(dtype=bool)
+        open_lim_dn_arr = open_ret_df.le(-0.095).fillna(False).to_numpy(dtype=bool)
+    # Cross-sectional size z-score matrix for Barra-style size exposure attribution
+    log_mc_df = bundle.fields.get("log_mktcap")
+    if log_mc_df is not None:
+        mc_z_df = log_mc_df.sub(log_mc_df.mean(axis=1), axis=0).div(log_mc_df.std(axis=1).replace(0.0, np.nan), axis=0)
+        mc_z_arr = mc_z_df.to_numpy(dtype=np.float64)
+    else:
+        mc_z_arr = np.full_like(close_arr, np.nan)
     score_arr = scores_df.to_numpy(dtype=np.float64)
 
     # Determine date window
@@ -187,6 +204,7 @@ def run_portfolio_backtest(
     dd_series = np.zeros(len(idx_slice), dtype=np.float64)
     gross_exp_series = np.zeros(len(idx_slice), dtype=np.float64)
     daily_turnover = np.zeros(len(idx_slice), dtype=np.float64)
+    size_z_series = np.full(len(idx_slice), np.nan, dtype=np.float64)
 
     trades: list[dict[str, Any]] = []
     closed_trade_pnls: list[float] = []
@@ -222,7 +240,8 @@ def run_portfolio_backtest(
             # 1) Sells first
             for j, reason in pending_sells:
                 sellable = max(0.0, shares[j] - bought_today[j])
-                if sellable <= 0 or not trad_arr[t, j] or lim_dn_arr[t, j]:
+                # Strict open-auction tradability: non-suspended & not open-auction limit-down (no close[t] lookahead!)
+                if sellable <= 0 or not np.isfinite(o_t[j]) or o_t[j] <= 0 or not np.isfinite(vol_arr[t, j]) or vol_arr[t, j] <= 0 or open_lim_dn_arr[t, j]:
                     continue
                 px = float(px_exec[j])
                 if not np.isfinite(px) or px <= 0:
@@ -257,7 +276,8 @@ def run_portfolio_backtest(
             for j, target_w, reason in pending_buys:
                 if int(np.sum(shares > 0)) >= top_k:
                     break
-                if shares[j] > 0 or not trad_arr[t, j] or lim_up_arr[t, j]:
+                # Strict open-auction tradability: non-suspended & not open-auction limit-up (no close[t] lookahead!)
+                if shares[j] > 0 or not np.isfinite(o_t[j]) or o_t[j] <= 0 or not np.isfinite(vol_arr[t, j]) or vol_arr[t, j] <= 0 or open_lim_up_arr[t, j]:
                     continue
                 px = float(px_exec[j])
                 if not np.isfinite(px) or px <= 0:
@@ -482,6 +502,11 @@ def run_portfolio_backtest(
         dd_series[step] = dd_eod
         gross_exp_series[step] = mv_eod / eq_eod if eq_eod > 1e-6 else 0.0
         daily_turnover[step] = traded_notional / eq_eod if eq_eod > 1e-6 else 0.0
+        if mv_eod > 1e-6:
+            w_vec = mv_vec / mv_eod
+            valid_sz = (w_vec > 0) & np.isfinite(mc_z_arr[t])
+            if np.any(valid_sz):
+                size_z_series[step] = float(np.sum(w_vec[valid_sz] * mc_z_arr[t, valid_sz]) / np.sum(w_vec[valid_sz]))
 
     # --- Compute Institutional Performance Metrics ---
     n_days = len(idx_slice)
@@ -521,6 +546,15 @@ def run_portfolio_backtest(
     bm_cagr = float(bm_nav[-1] ** (252.0 / max(1, n_days)) - 1.0) if bm_nav[-1] > 0 else 0.0
     excess_nav = nav / np.where(bm_nav > 1e-6, bm_nav, 1.0)
     excess_cagr = cagr - bm_cagr
+    # Institutional relative-performance metrics: Excess IR & Excess Max Drawdown
+    bm_daily_rets = np.diff(bm_nav) / np.where(bm_nav[:-1] > 1e-6, bm_nav[:-1], 1.0)
+    active_rets = daily_rets - bm_daily_rets
+    tracking_err = float(np.std(active_rets, ddof=1) * math.sqrt(252.0)) if len(active_rets) > 1 else 0.0
+    excess_ir = float((np.mean(active_rets) * 252.0) / tracking_err) if tracking_err > 1e-12 else 0.0
+    ex_peak = np.maximum.accumulate(excess_nav)
+    excess_max_dd = float(np.max((ex_peak - excess_nav) / np.where(ex_peak > 1e-6, ex_peak, 1.0))) if len(excess_nav) else 0.0
+    finite_sz = size_z_series[np.isfinite(size_z_series)]
+    avg_size_zscore = float(np.mean(finite_sz)) if len(finite_sz) else 0.0
 
     # Win rate & Profit factor on closed trades
     n_closed = len(closed_trade_pnls)
@@ -664,6 +698,10 @@ def run_portfolio_backtest(
             "benchmark_return": round(bm_total_ret, 4),
             "benchmark_cagr": round(bm_cagr, 4),
             "excess_cagr": round(excess_cagr, 4),
+            "excess_ir": round(excess_ir, 3),
+            "tracking_error": round(tracking_err, 4),
+            "excess_max_dd": round(excess_max_dd, 4),
+            "avg_size_zscore": round(avg_size_zscore, 3),
             "ann_vol": round(ann_vol, 4),
             "sharpe": round(sharpe, 3),
             "sortino": round(sortino, 3),
@@ -683,6 +721,7 @@ def run_portfolio_backtest(
         },
         "audit": {
             "no_same_day_close_lookahead": cfg.execution_price == "next_open",
+            "open_auction_limit_check_no_close_lookahead": cfg.execution_price == "next_open",
             "pit_valuation_lag1": True,
             "concentration_guard_passed": max_single_weight_observed <= max_w + 0.05,
             "t1_and_lot_enforced": True,

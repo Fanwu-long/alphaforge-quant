@@ -87,13 +87,13 @@ def daily_rank_ic_series(
     return ic.dropna()
 
 
-def newey_west_tstat(series: np.ndarray, lags: int = 9) -> tuple[float, float]:
-    """Newey-West HAC t-statistic and two-sided p-value for autocorrelated IC series."""
+def newey_west_lrv_and_tstat(series: np.ndarray, lags: int = 9) -> tuple[float, float, float]:
+    """Return (long_run_variance, Newey-West HAC t-statistic, two-sided p-value)."""
     arr = np.asarray(series, dtype=np.float64)
     arr = arr[np.isfinite(arr)]
     n = len(arr)
     if n < 15:
-        return 0.0, 1.0
+        return 0.0, 0.0, 1.0
     mean = float(arr.mean())
     d = arr - mean
     gamma0 = float(np.dot(d, d) / n)
@@ -104,14 +104,28 @@ def newey_west_tstat(series: np.ndarray, lags: int = 9) -> tuple[float, float]:
         gk = float(np.dot(d[k:], d[:-k]) / n)
         var += 2.0 * w * gk
     if var <= 1e-18:
-        return 0.0, 1.0
+        return 0.0, 0.0, 1.0
     se = math.sqrt(var / n)
     t_val = mean / se
     p_val = float(2.0 * (1.0 - stats.t.cdf(abs(t_val), df=n - 1)))
-    return float(t_val), p_val
+    return float(var), float(t_val), p_val
 
 
-def _ic_stats(ic: pd.Series, hac_lags: int = 9) -> dict[str, Any]:
+def newey_west_tstat(series: np.ndarray, lags: int = 9) -> tuple[float, float]:
+    """Newey-West HAC t-statistic and two-sided p-value for autocorrelated IC series."""
+    _, t_val, p_val = newey_west_lrv_and_tstat(series, lags=lags)
+    return t_val, p_val
+
+
+def _ic_stats(ic: pd.Series, hac_lags: int = 9, horizon: int = 1) -> dict[str, Any]:
+    """Compute cross-sectional IC summary with horizon-adjusted & HAC annualized ICIR.
+
+    For overlapping h-day forward returns evaluated daily, multiplying daily ICIR by sqrt(252)
+    inflates annualized ICIR by ~sqrt(h) due to (h-1)-day serial overlap. We therefore report:
+      - ann_icir: non-overlapping period annualization, icir * sqrt(252 / horizon)
+      - ann_icir_hac: Newey-West long-run variance adjusted, (mean_ic / sqrt(LRV)) * sqrt(252)
+      - ann_icir_naive_daily: unadjusted icir * sqrt(252) kept only for diagnostic comparison
+    """
     if ic.empty or len(ic) < 10:
         return {
             "n_days": int(len(ic)),
@@ -119,6 +133,8 @@ def _ic_stats(ic: pd.Series, hac_lags: int = 9) -> dict[str, Any]:
             "std_ic": 0.0,
             "icir": 0.0,
             "ann_icir": 0.0,
+            "ann_icir_hac": 0.0,
+            "ann_icir_naive_daily": 0.0,
             "t_stat_hac": 0.0,
             "p_value_hac": 1.0,
             "win_rate": 0.0,
@@ -127,8 +143,11 @@ def _ic_stats(ic: pd.Series, hac_lags: int = 9) -> dict[str, Any]:
     mean_ic = float(arr.mean())
     std_ic = float(arr.std(ddof=1))
     icir = float(mean_ic / std_ic) if std_ic > 1e-12 else 0.0
-    ann_icir = float(icir * math.sqrt(252.0))
-    t_hac, p_hac = newey_west_tstat(arr, lags=hac_lags)
+    eff_horizon = max(1, int(horizon))
+    ann_icir = float(icir * math.sqrt(252.0 / eff_horizon))
+    ann_icir_naive = float(icir * math.sqrt(252.0))
+    lrv, t_hac, p_hac = newey_west_lrv_and_tstat(arr, lags=hac_lags)
+    ann_icir_hac = float((mean_ic / math.sqrt(lrv)) * math.sqrt(252.0)) if lrv > 1e-18 else 0.0
     win_rate = float((arr > 0).mean())
     return {
         "n_days": int(len(arr)),
@@ -136,6 +155,8 @@ def _ic_stats(ic: pd.Series, hac_lags: int = 9) -> dict[str, Any]:
         "std_ic": round(std_ic, 6),
         "icir": round(icir, 6),
         "ann_icir": round(ann_icir, 4),
+        "ann_icir_hac": round(ann_icir_hac, 4),
+        "ann_icir_naive_daily": round(ann_icir_naive, 4),
         "t_stat_hac": round(t_hac, 4),
         "p_value_hac": round(p_hac, 6),
         "win_rate": round(win_rate, 4),
@@ -274,9 +295,9 @@ def evaluate_factor_matrix(
     ic_oos = ic_full[ic_full.index >= oos_start]
 
     hac_lags = max(1, horizon - 1)
-    full_s = _ic_stats(ic_full, hac_lags=hac_lags)
-    train_s = _ic_stats(ic_train, hac_lags=hac_lags)
-    oos_s = _ic_stats(ic_oos, hac_lags=hac_lags)
+    full_s = _ic_stats(ic_full, hac_lags=hac_lags, horizon=horizon)
+    train_s = _ic_stats(ic_train, hac_lags=hac_lags, horizon=horizon)
+    oos_s = _ic_stats(ic_oos, hac_lags=hac_lags, horizon=horizon)
 
     # Yearly breakdown
     yearly: list[dict[str, Any]] = []
@@ -284,7 +305,7 @@ def evaluate_factor_matrix(
         years = pd.Series(ic_full.index).str.slice(0, 4).values
         for yr in sorted(set(years)):
             sub = ic_full[years == yr]
-            s = _ic_stats(sub, hac_lags=hac_lags)
+            s = _ic_stats(sub, hac_lags=hac_lags, horizon=horizon)
             yearly.append({
                 "year": yr,
                 "mean_ic": s["mean_ic"],
@@ -317,8 +338,8 @@ def evaluate_factor_matrix(
     decay: list[dict[str, Any]] = []
     for h in (1, 5, 10, 20):
         ic_h = daily_rank_ic_series(z, ret_map[h])
-        st_h = _ic_stats(ic_h, hac_lags=max(1, h - 1))
-        decay.append({"horizon": h, "mean_ic": st_h["mean_ic"], "icir": st_h["icir"]})
+        st_h = _ic_stats(ic_h, hac_lags=max(1, h - 1), horizon=h)
+        decay.append({"horizon": h, "mean_ic": st_h["mean_ic"], "icir": st_h["icir"], "ann_icir": st_h["ann_icir"]})
 
     # Factor autocorrelation
     ac1 = factor_autocorr(z, lag=1)

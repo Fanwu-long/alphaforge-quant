@@ -158,6 +158,7 @@ def train_triple_ensemble(
             "mean_ic": eval_res["full"]["mean_ic"],
             "icir": eval_res["full"]["icir"],
             "ann_icir": eval_res["full"]["ann_icir"],
+            "ann_icir_hac": eval_res["full"]["ann_icir_hac"],
             "t_stat_hac": eval_res["full"]["t_stat_hac"],
             "recent_oos_ic": eval_res["oos"]["mean_ic"],
             "recent_oos_icir": eval_res["oos"]["icir"],

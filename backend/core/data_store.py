@@ -53,6 +53,8 @@ class MarketBundle:
     fwd_open_ret: dict[int, pd.DataFrame]
     compiled_at: str
     n_financial_quarters: int = 0
+    open_limit_up: pd.DataFrame | None = None
+    open_limit_down: pd.DataFrame | None = None
 
     def summary(self) -> dict[str, Any]:
         close_cov = float(self.fields["close"].notna().mean().mean())
@@ -560,12 +562,15 @@ class DataStore:
 
         prev_close = close.shift(1)
         pct_chg = close / prev_close.replace(0.0, np.nan) - 1.0
+        open_pct_chg = open_ / prev_close.replace(0.0, np.nan) - 1.0
         limits = np.array(
             [_limit_pct_for_code(c, bool(meta.loc[c, "is_st"]) if c in meta.index else False) for c in codes],
             dtype=np.float64,
         )
         limit_up = pct_chg.ge(limits[None, :])
         limit_down = pct_chg.le(-limits[None, :])
+        open_limit_up = open_pct_chg.ge(limits[None, :])
+        open_limit_down = open_pct_chg.le(-limits[None, :])
 
         bar_count = close.notna().cumsum()
         avg_amt_20 = amount.rolling(20, min_periods=10).mean()
@@ -595,6 +600,8 @@ class DataStore:
             fwd_open_ret=fwd_open_ret,
             compiled_at=compiled_at,
             n_financial_quarters=n_fin_q,
+            open_limit_up=open_limit_up.fillna(False),
+            open_limit_down=open_limit_down.fillna(False),
         )
 
     def _build_and_save(self) -> MarketBundle:

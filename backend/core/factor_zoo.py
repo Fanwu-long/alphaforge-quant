@@ -348,7 +348,14 @@ class FactorLibrary:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._matrix_cache: dict[str, pd.DataFrame] = {}
+        self._cache_bundle_sig: tuple[int, str, int, int] | None = None
         self._ensure_initialized()
+
+    def _sync_bundle_cache(self, bundle: MarketBundle) -> None:
+        sig = (id(bundle), str(bundle.compiled_at), len(bundle.dates), len(bundle.codes))
+        if self._cache_bundle_sig != sig:
+            self._matrix_cache.clear()
+            self._cache_bundle_sig = sig
 
     def _ensure_initialized(self) -> None:
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -426,6 +433,7 @@ class FactorLibrary:
 
     def compute_matrix(self, factor_id: str, bundle: MarketBundle) -> pd.DataFrame:
         with self._lock:
+            self._sync_bundle_cache(bundle)
             if factor_id in self._matrix_cache:
                 return self._matrix_cache[factor_id]
             meta = self.get_factor(factor_id)

@@ -34,3 +34,10 @@ DEFAULT_MIN_LIST_DAYS = 60
 DEFAULT_TRAIN_END = "2023-12-31"
 DEFAULT_OOS_START = "2024-01-01"
 DEFAULT_HORIZON = 10
+
+# Strict 3-way Train / Validation / Lockbox OOS split for autonomous factor selection
+# (prevents selection-bias leakage into the 2024+ Lockbox OOS test period)
+AUTO_RESEARCH_TRAIN_END = "2022-12-31"
+AUTO_RESEARCH_VAL_START = "2023-01-01"
+AUTO_RESEARCH_VAL_END = "2023-12-31"
+AUTO_RESEARCH_LOCKBOX_START = "2024-01-01"

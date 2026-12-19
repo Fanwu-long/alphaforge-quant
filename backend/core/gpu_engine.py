@@ -104,6 +104,7 @@ def gpu_mine_factors(
     horizon: int = config.DEFAULT_HORIZON,
     train_end: str = config.DEFAULT_TRAIN_END,
     oos_start: str = config.DEFAULT_OOS_START,
+    oos_end: str | None = None,
     min_train_icir: float = 0.08,
     max_corr: float = 0.70,
     top_n: int = 12,
@@ -129,7 +130,10 @@ def gpu_mine_factors(
     y_valid_f = y_valid.to(torch.float32)
 
     tr_mask_d = torch.tensor(dates <= train_end, device=device)
-    oos_mask_d = torch.tensor(dates >= oos_start, device=device)
+    if oos_end:
+        oos_mask_d = torch.tensor((dates >= oos_start) & (dates <= oos_end), device=device)
+    else:
+        oos_mask_d = torch.tensor(dates >= oos_start, device=device)
 
     # 1. Build 24 rich economic base primitives (both Technical & PIT Financial) on CPU -> upload as ranked GPU tensors!
     primitive_specs: list[tuple[str, str, str]] = [
@@ -350,10 +354,15 @@ def gpu_mine_factors(
             continue
         accepted_vecs.append(v)
         rec = scored_records[idx]
-        # Full institutional tearsheet
+        # Full institutional tearsheet (when oos_end is set, restrict validation evaluation strictly <= oos_end
+        # so the post-validation Lockbox OOS remains 100% untouched during factor selection!)
         mat_cpu = evaluate_formula(rec["formula"], bundle.fields)
+        if oos_end:
+            mat_eval = mat_cpu.where(mat_cpu.index.to_series().le(oos_end), axis=0)
+        else:
+            mat_eval = mat_cpu
         full_eval = evaluate_factor_matrix(
-            mat_cpu, bundle, horizon=horizon, train_end=train_end, oos_start=oos_start, include_quantiles=True,
+            mat_eval, bundle, horizon=horizon, train_end=train_end, oos_start=oos_start, include_quantiles=True,
         )
         selected.append({
             "name": rec["name"],
@@ -636,6 +645,7 @@ def gpu_train_alphanet(
             "mean_ic": eval_res["full"]["mean_ic"],
             "icir": eval_res["full"]["icir"],
             "ann_icir": eval_res["full"]["ann_icir"],
+            "ann_icir_hac": eval_res["full"]["ann_icir_hac"],
             "t_stat_hac": eval_res["full"]["t_stat_hac"],
             "recent_oos_ic": eval_res["oos"]["mean_ic"],
             "recent_oos_icir": eval_res["oos"]["icir"],

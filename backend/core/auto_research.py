@@ -108,6 +108,9 @@ def run_autonomous_research_cycle(
         bundle=bundle,
         n_candidates=n_candidates,
         horizon=config.DEFAULT_HORIZON,
+        train_end=config.AUTO_RESEARCH_TRAIN_END,
+        oos_start=config.AUTO_RESEARCH_VAL_START,
+        oos_end=config.AUTO_RESEARCH_VAL_END,
         min_train_icir=min_train_icir,
         max_corr=max_corr,
         top_n=14,
@@ -116,9 +119,10 @@ def run_autonomous_research_cycle(
         progress_cb=lambda p: progress_cb({"stage": "1/4 GPU 批量因子挖掘", **p}) if progress_cb else None,
     )
 
-    # 2. Apply Strict 3-Gate Institutional Quality Filter
+    # 2. Apply Strict 3-Gate Institutional Quality Filter (evaluated ONLY on 2023 Validation window;
+    # 2024+ Lockbox OOS is strictly sealed from factor selection to prevent data snooping!)
     if progress_cb:
-        progress_cb({"stage": "2/4 三重门禁验真与自动入库", "detail": "校验 OOS IC / ICIR / HAC t-stat / 正交相关性..."})
+        progress_cb({"stage": "2/4 三重门禁验真与自动入库", "detail": "在 2023 验证期校验 IC / ICIR / HAC t-stat / 正交相关性（封存 2024+ Lockbox OOS）..."})
 
     promoted: list[dict[str, Any]] = []
     rejected_gate: list[dict[str, Any]] = []
@@ -210,9 +214,39 @@ def run_autonomous_research_cycle(
         )
 
         if progress_cb:
-            progress_cb({"stage": "4/4 冠军/挑战者 OOS 回测对比", "detail": "执行严格 T+1 开盘 + EMA(10) 月度低换手 + 14%硬止损 + 行业上限回测..."})
+            progress_cb({"stage": "4/4 冠军/挑战者验证期回测对比", "detail": "仅在 2022–2023 验证期执行 Champion/Challenger 晋级对比（封存 2024+ Lockbox OOS）..."})
 
         sc = load_model_scores(challenger_model["id"])
+        # Strict anti-snooping: Champion promotion uses ONLY pre-Lockbox validation window (<= 2023-12-31)
+        val_end = min(str(bundle.dates[-1]), config.AUTO_RESEARCH_VAL_END)
+        bt_val = run_portfolio_backtest(
+            bundle=bundle,
+            score_matrix=sc,
+            cfg=BacktestConfig(
+                strategy_type="alpha_model",
+                source_id=challenger_model["id"],
+                start_date="2022-01-01",
+                end_date=val_end,
+                initial_cash=config.DEFAULT_INITIAL_CASH,
+                top_k=12,
+                max_single_weight=0.12,
+                max_industry_weight=0.25,
+                vol_target=0.0,
+                stop_loss_pct=0.14,
+                weighting="inv_vol",
+                rebalance_freq="monthly",
+                score_smoothing=10,
+                sell_rank_buffer=48,
+                min_hold_days=10,
+                max_turnover_names=3,
+                execution_price="next_open",
+                index_gate=False,
+                dd_halt=0.20,
+                benchmark="000300",
+            ),
+            save_run=False,
+        )
+        # Full-period telemetry backtest (saved for dashboard inspection, NOT used to select Champion!)
         bt = run_portfolio_backtest(
             bundle=bundle,
             score_matrix=sc,
@@ -241,7 +275,16 @@ def run_autonomous_research_cycle(
             save_run=True,
         )
 
-        ch_score = _composite_score(bt["metrics"], challenger_model["summary"])
+        # Score strictly on pre-Lockbox validation metrics
+        val_summary = {
+            "ann_icir": float(
+                next(
+                    (f.get("oos_icir", 0.0) * (252.0 / config.DEFAULT_HORIZON) ** 0.5 for f in challenger_model.get("folds", []) if f.get("fold") == "Fold2_2023"),
+                    0.0,
+                )
+            )
+        }
+        ch_score = _composite_score(bt_val["metrics"], val_summary)
         cur_champ = get_champion()
         champ_score = float(cur_champ["composite_score"]) if cur_champ else -999.0
 
