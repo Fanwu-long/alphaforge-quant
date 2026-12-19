@@ -1,0 +1,33 @@
+# Python & Virtualenv
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Frontend build & dependencies
+frontend/node_modules/
+frontend/dist/
+
+# Local market data, compiled caches, trained binaries & SQLite DB
+# (Reproducible via scripts/expand_data.py & scripts/fetch_events.py)
+data/
+logs/
+*.parquet
+*.db
+*.sqlite*
+*.pt
+*.pkl
+*.log
+
+# Local IDE / OS / Agent scratch
+.agents/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+.env
+.env.*
